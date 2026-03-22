@@ -53,6 +53,30 @@ class OnPolicyRunner:
 
         self.current_learning_iteration = 0
 
+        # Initialize NaN watchdog — always active for NaN detection and state dump.
+        # State recording (ring buffer) is optional and controlled by config or env var.
+        self._nan_watchdog = None
+        nan_watchdog_cfg = self.cfg.get("nan_watchdog", {})
+        # Environment variable overrides
+        if os.environ.get("NAN_WATCHDOG_DIR"):
+            nan_watchdog_cfg["dump_dir"] = os.environ["NAN_WATCHDOG_DIR"]
+        if os.environ.get("NAN_WATCHDOG_HISTORY"):
+            nan_watchdog_cfg["history_size"] = int(os.environ["NAN_WATCHDOG_HISTORY"])
+        # Default dump dir to log_dir/nan_dumps
+        nan_watchdog_cfg.setdefault("dump_dir", os.path.join(log_dir or ".", "nan_dumps"))
+        nan_watchdog_cfg.setdefault("history_size", 0)  # No recording by default (just detection + dump)
+        nan_watchdog_cfg.setdefault("max_dumps", 3)
+        try:
+            from isaaclab.utils.nan_watchdog import NaNWatchdog
+            self._nan_watchdog = NaNWatchdog(
+                env=self.env,
+                dump_dir=nan_watchdog_cfg["dump_dir"],
+                history_size=nan_watchdog_cfg["history_size"],
+                max_dumps=nan_watchdog_cfg["max_dumps"],
+            )
+        except ImportError:
+            pass  # Isaac Lab not available, fall back to basic check_nan
+
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop for the specified number of iterations."""
         # Randomize initial episode lengths (for exploration)
@@ -79,6 +103,7 @@ class OnPolicyRunner:
         for it in range(start_it, total_it):
             start = time.time()
             # Rollout
+            rollout_step = 0
             with torch.inference_mode():
                 for _ in range(self.cfg["num_steps_per_env"]):
                     # Sample actions
@@ -87,7 +112,20 @@ class OnPolicyRunner:
                     obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
                     # Check for NaN values from the environment
                     if self.cfg.get("check_for_nan", True):
-                        check_nan(obs, rewards, dones)
+                        # Use NaN watchdog (always active for detection, optional state recording)
+                        if self._nan_watchdog is not None:
+                            nan_env_ids = self._nan_watchdog.step(obs, rewards, dones, actions, step=it * self.cfg["num_steps_per_env"] + rollout_step)
+                            if nan_env_ids:
+                                # Replace NaN with zeros in affected envs and mark them as done
+                                # so they get reset on the next step
+                                nan_idx = torch.tensor(nan_env_ids, device=dones.device)
+                                for key in obs:
+                                    obs[key][nan_idx] = torch.nan_to_num(obs[key][nan_idx], nan=0.0)
+                                rewards[nan_idx] = 0.0
+                                dones[nan_idx] = True
+                        else:
+                            check_nan(obs, rewards, dones)
+                    rollout_step += 1
                     # Move to device
                     obs, rewards, dones = (obs.to(self.device), rewards.to(self.device), dones.to(self.device))
                     # Process the step
