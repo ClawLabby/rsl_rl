@@ -154,7 +154,10 @@ class GaussianDistribution(Distribution):
 
         # Learnable std parameters
         if std_type == "scalar":
-            self.std_param = nn.Parameter(init_std * torch.ones(output_dim))
+            # Initialize so that softplus(std_param) = init_std
+            # inverse_softplus(x) = log(exp(x) - 1)
+            init_param = torch.log(torch.exp(init_std * torch.ones(output_dim)) - 1.0)
+            self.std_param = nn.Parameter(init_param)
         elif std_type == "log":
             self.log_std_param = nn.Parameter(torch.log(init_std * torch.ones(output_dim)))
         else:
@@ -170,7 +173,7 @@ class GaussianDistribution(Distribution):
         """Update the Gaussian distribution from MLP output."""
         mean = mlp_output
         if self.std_type == "scalar":
-            std = self.std_param.expand_as(mean)
+            std = torch.nn.functional.softplus(self.std_param).clamp(min=1e-6).expand_as(mean)
         elif self.std_type == "log":
             std = torch.exp(self.log_std_param).expand_as(mean)
         self._distribution = Normal(mean, std)
