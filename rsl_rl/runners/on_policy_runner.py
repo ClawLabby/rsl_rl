@@ -108,8 +108,16 @@ class OnPolicyRunner:
                             if nan_env_ids:
                                 # Replace NaN with zeros and mark as done for reset
                                 nan_idx = torch.tensor(nan_env_ids, device=dones.device)
-                                for key in obs:
-                                    obs[key][nan_idx] = torch.nan_to_num(obs[key][nan_idx], nan=0.0)
+                                # Handle both plain dict and TensorDict observations
+                                if hasattr(obs, 'apply_'):
+                                    # TensorDict path — apply in-place nan replacement
+                                    subset = obs[nan_idx]
+                                    subset = subset.apply_(lambda t: torch.nan_to_num(t, nan=0.0) if t.is_floating_point() else t)
+                                    obs[nan_idx] = subset
+                                else:
+                                    for key in obs:
+                                        if isinstance(obs[key], torch.Tensor):
+                                            obs[key][nan_idx] = torch.nan_to_num(obs[key][nan_idx], nan=0.0)
                                 rewards[nan_idx] = 0.0
                                 dones[nan_idx] = True
                         else:
