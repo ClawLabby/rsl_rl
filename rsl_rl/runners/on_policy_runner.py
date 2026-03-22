@@ -54,25 +54,16 @@ class OnPolicyRunner:
         self.current_learning_iteration = 0
 
         # Initialize NaN watchdog — always active for NaN detection and state dump.
-        # State recording (ring buffer) is optional and controlled by config or env var.
         self._nan_watchdog = None
-        nan_watchdog_cfg = self.cfg.get("nan_watchdog", {})
-        # Environment variable overrides
-        if os.environ.get("NAN_WATCHDOG_DIR"):
-            nan_watchdog_cfg["dump_dir"] = os.environ["NAN_WATCHDOG_DIR"]
-        if os.environ.get("NAN_WATCHDOG_HISTORY"):
-            nan_watchdog_cfg["history_size"] = int(os.environ["NAN_WATCHDOG_HISTORY"])
-        # Default dump dir to log_dir/nan_dumps
-        nan_watchdog_cfg.setdefault("dump_dir", os.path.join(log_dir or ".", "nan_dumps"))
-        nan_watchdog_cfg.setdefault("history_size", 0)  # No recording by default (just detection + dump)
-        nan_watchdog_cfg.setdefault("max_dumps", 3)
+        dump_dir = os.environ.get(
+            "NAN_WATCHDOG_DIR",
+            os.path.join(log_dir or ".", "nan_dumps")
+        )
         try:
             from isaaclab.utils.nan_watchdog import NaNWatchdog
             self._nan_watchdog = NaNWatchdog(
-                env=self.env,
-                dump_dir=nan_watchdog_cfg["dump_dir"],
-                history_size=nan_watchdog_cfg["history_size"],
-                max_dumps=nan_watchdog_cfg["max_dumps"],
+                dump_dir=dump_dir,
+                max_dumps=self.cfg.get("nan_watchdog", {}).get("max_dumps", 3),
             )
         except ImportError:
             pass  # Isaac Lab not available, fall back to basic check_nan
@@ -112,12 +103,10 @@ class OnPolicyRunner:
                     obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
                     # Check for NaN values from the environment
                     if self.cfg.get("check_for_nan", True):
-                        # Use NaN watchdog (always active for detection, optional state recording)
                         if self._nan_watchdog is not None:
-                            nan_env_ids = self._nan_watchdog.step(obs, rewards, dones, actions, step=it * self.cfg["num_steps_per_env"] + rollout_step)
+                            nan_env_ids = self._nan_watchdog.check(obs, rewards, dones, actions, step=it * self.cfg["num_steps_per_env"] + rollout_step)
                             if nan_env_ids:
-                                # Replace NaN with zeros in affected envs and mark them as done
-                                # so they get reset on the next step
+                                # Replace NaN with zeros and mark as done for reset
                                 nan_idx = torch.tensor(nan_env_ids, device=dones.device)
                                 for key in obs:
                                     obs[key][nan_idx] = torch.nan_to_num(obs[key][nan_idx], nan=0.0)
