@@ -376,16 +376,6 @@ class PPO:
             # Skip optimizer step if gradients are NaN/Inf to prevent weight corruption
             if torch.isfinite(grad_norm_actor) and torch.isfinite(grad_norm_critic):
                 self.optimizer.step()
-                # Check if optimizer step corrupted any parameters
-                for name, param in self.actor.named_parameters():
-                    if param.isnan().any():
-                        import logging
-                        logging.getLogger(__name__).error(
-                            f"NaN in actor param '{name}' AFTER optimizer step! "
-                            f"grad_norm={grad_norm_actor.item():.4e}"
-                        )
-                        # Restore from pre-step backup
-                        param.data.copy_(torch.nan_to_num(param.data, nan=0.0))
             else:
                 self.optimizer.zero_grad()
             # Apply the gradients for RND

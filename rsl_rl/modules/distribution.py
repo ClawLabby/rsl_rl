@@ -176,13 +176,12 @@ class GaussianDistribution(Distribution):
             std = torch.nn.functional.softplus(self.std_param).clamp(min=1e-6).expand_as(mean)
         elif self.std_type == "log":
             std = torch.exp(self.log_std_param).expand_as(mean)
-        # Debug: check for negative/NaN std before creating distribution
+        # Safety: clamp std to prevent NaN in distribution after gradient corruption
         if (std <= 0).any() or std.isnan().any():
             import logging
-            logging.getLogger(__name__).error(
-                f"BAD STD! min={std.min().item():.6e}, max={std.max().item():.6e}, "
-                f"nan={std.isnan().sum().item()}, neg={(std<=0).sum().item()}, "
-                f"std_param min={self.std_param.min().item():.6e}, max={self.std_param.max().item():.6e}"
+            logging.getLogger(__name__).warning(
+                f"Invalid std detected (min={std.min().item():.2e}, nan={std.isnan().sum().item()},"
+                f" neg={(std <= 0).sum().item()}). Clamping to 1e-6."
             )
             std = torch.nan_to_num(std, nan=1e-6).clamp(min=1e-6)
         self._distribution = Normal(mean, std)

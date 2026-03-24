@@ -26,18 +26,17 @@ class TestGaussianDistributionSoftplusFix:
         assert (dist.std > 0).all(), f"std has non-positive values: {dist.std}"
 
     def test_scalar_std_positive_after_nan_param(self) -> None:
-        """If std_param becomes NaN (from gradient explosion), softplus(NaN) = NaN.
-        The clamp should handle this - but NaN > min is False, so clamp alone won't fix NaN.
-        This test documents the behavior."""
+        """If std_param becomes NaN (from gradient explosion), the safety clamp
+        should catch it and produce a small positive std rather than propagating NaN."""
         dist = GaussianDistribution(output_dim=4, init_std=1.0, std_type="scalar")
         mean = torch.zeros(1, 4)
 
         dist.std_param.data.fill_(float('nan'))
         dist.update(mean)
 
-        # softplus(NaN) = NaN, clamp(NaN, min=1e-6) = NaN
-        # This is expected - NaN params need to be caught earlier (optimizer skip)
-        assert dist.std.isnan().all(), "softplus(NaN) should produce NaN (caught by optimizer skip)"
+        # The safety clamp in update() catches NaN and clamps to 1e-6
+        assert not dist.std.isnan().any(), "NaN std should be clamped, not propagated"
+        assert (dist.std > 0).all(), f"std should be positive after NaN clamp, got {dist.std}"
 
     def test_scalar_std_underflow_protection(self) -> None:
         """softplus(-500) underflows to 0.0 in float32. The clamp should prevent this."""

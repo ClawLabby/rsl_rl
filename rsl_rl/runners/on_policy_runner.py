@@ -66,18 +66,9 @@ class OnPolicyRunner:
         obs = self.env.get_observations().to(self.device)
         self.alg.train_mode()  # switch to train mode (for dropout for example)
 
-        # Ensure all parameters are in-synced
+        # Ensure all parameters are in-sync across ranks
         if self.is_distributed:
-            # Debug: check std_param before broadcast
-            for name, param in self.alg.actor.named_parameters():
-                if 'std' in name:
-                    print(f"[RANK {self.gpu_global_rank}] BEFORE broadcast: {name} = {param.data[:5].tolist()}")
-            print(f"Synchronizing parameters for rank {self.gpu_global_rank}...")
             self.alg.broadcast_parameters()
-            # Debug: check std_param after broadcast
-            for name, param in self.alg.actor.named_parameters():
-                if 'std' in name:
-                    print(f"[RANK {self.gpu_global_rank}] AFTER broadcast: {name} = {param.data[:5].tolist()}")
 
         # Initialize the logging writer
         self.logger.init_logging_writer()
