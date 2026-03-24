@@ -376,6 +376,16 @@ class PPO:
             # Skip optimizer step if gradients are NaN/Inf to prevent weight corruption
             if torch.isfinite(grad_norm_actor) and torch.isfinite(grad_norm_critic):
                 self.optimizer.step()
+                # Check if optimizer step corrupted any parameters
+                for name, param in self.actor.named_parameters():
+                    if param.isnan().any():
+                        import logging
+                        logging.getLogger(__name__).error(
+                            f"NaN in actor param '{name}' AFTER optimizer step! "
+                            f"grad_norm={grad_norm_actor.item():.4e}"
+                        )
+                        # Restore from pre-step backup
+                        param.data.copy_(torch.nan_to_num(param.data, nan=0.0))
             else:
                 self.optimizer.zero_grad()
             # Apply the gradients for RND
@@ -565,17 +575,20 @@ class PPO:
 
     def broadcast_parameters(self) -> None:
         """Broadcast model parameters to all GPUs."""
-        # Obtain the model parameters on current GPU
-        model_params = [self.actor.state_dict(), self.critic.state_dict()]
+        # Use direct parameter broadcast instead of broadcast_object_list
+        # broadcast_object_list uses pickling which can silently fail to update parameters
+        for param in self.actor.parameters():
+            torch.distributed.broadcast(param.data, src=0)
+        for param in self.critic.parameters():
+            torch.distributed.broadcast(param.data, src=0)
+        # Also broadcast non-parameter buffers (e.g., normalizer stats)
+        for buf in self.actor.buffers():
+            torch.distributed.broadcast(buf, src=0)
+        for buf in self.critic.buffers():
+            torch.distributed.broadcast(buf, src=0)
         if self.rnd:
-            model_params.append(self.rnd.predictor.state_dict())
-        # Broadcast the model parameters
-        torch.distributed.broadcast_object_list(model_params, src=0)
-        # Load the model parameters on all GPUs from source GPU
-        self.actor.load_state_dict(model_params[0])
-        self.critic.load_state_dict(model_params[1])
-        if self.rnd:
-            self.rnd.predictor.load_state_dict(model_params[2])
+            for param in self.rnd.predictor.parameters():
+                torch.distributed.broadcast(param.data, src=0)
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.

@@ -184,7 +184,7 @@ class GaussianDistribution(Distribution):
                 f"nan={std.isnan().sum().item()}, neg={(std<=0).sum().item()}, "
                 f"std_param min={self.std_param.min().item():.6e}, max={self.std_param.max().item():.6e}"
             )
-            std = std.clamp(min=1e-6)
+            std = torch.nan_to_num(std, nan=1e-6).clamp(min=1e-6)
         self._distribution = Normal(mean, std)
 
     def sample(self) -> torch.Tensor:
