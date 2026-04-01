@@ -85,8 +85,10 @@ class OnPolicyRunner:
                     actions = self.alg.act(obs)
                     # Step the environment
                     obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
-                    # Check for NaN values from the environment
-                    if self.cfg.get("check_for_nan", True):
+                    # Check for NaN values from the environment.
+                    # Skip if the wrapper has its own NaN watchdog (which detects, dumps, and recovers
+                    # instead of hard-crashing). The watchdog runs in env.step() above.
+                    if self.cfg.get("check_for_nan", True) and not getattr(self.env, "has_nan_watchdog", False):
                         check_nan(obs, rewards, dones)
                     # Move to device
                     obs, rewards, dones = (obs.to(self.device), rewards.to(self.device), dones.to(self.device))
