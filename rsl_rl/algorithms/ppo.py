@@ -371,9 +371,13 @@ class PPO:
                 self.reduce_parameters()
 
             # Apply the gradients for PPO
-            nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
-            nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
-            self.optimizer.step()
+            grad_norm_actor = nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+            grad_norm_critic = nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+            # Skip optimizer step if gradients are NaN/Inf to prevent weight corruption
+            if torch.isfinite(grad_norm_actor) and torch.isfinite(grad_norm_critic):
+                self.optimizer.step()
+            else:
+                self.optimizer.zero_grad()
             # Apply the gradients for RND
             if self.rnd_optimizer:
                 self.rnd_optimizer.step()
@@ -463,7 +467,62 @@ class PPO:
         if load_cfg.get("rnd") and self.rnd:
             self.rnd.load_state_dict(loaded_dict["rnd_state_dict"], strict=strict)
             self.rnd_optimizer.load_state_dict(loaded_dict["rnd_optimizer_state_dict"])
+
+        # Reset observation normalizer statistics if requested, or auto-detect
+        # when stale statistics would cause gradient explosion
+        if load_cfg.get("reset_normalizer", False):
+            self._reset_normalizers()
+        else:
+            self._auto_fix_normalizers()
+
         return load_cfg.get("iteration", False)
+
+    def _auto_fix_normalizers(self) -> None:
+        """Auto-detect and fix dangerous normalizer states after checkpoint load.
+
+        Zero-std dimensions in the normalizer (from observations that were constant
+        during training) can amplify new non-zero observations by 1/eps (100x),
+        causing gradient explosion in multi-GPU DDP training.
+        """
+        from rsl_rl.modules import EmpiricalNormalization
+
+        for name, model in [("actor", self.actor), ("critic", self.critic)]:
+            for module_name, module in model.named_modules():
+                if isinstance(module, EmpiricalNormalization) and module.count.item() > 0:
+                    zero_std_mask = module._std.squeeze() == 0
+                    zero_count = zero_std_mask.sum().item()
+                    if zero_count > 0:
+                        # Set zero-std dimensions to 1.0 (unit variance)
+                        # so they don't amplify observations
+                        module._std[0, zero_std_mask] = 1.0
+                        module._var[0, zero_std_mask] = 1.0
+                        import logging
+
+                        logging.getLogger(__name__).info(
+                            f"Fixed {zero_count} zero-std dims in {name}.{module_name} normalizer"
+                        )
+
+    def _reset_normalizers(self) -> None:
+        """Reset observation normalizer statistics on actor and critic.
+
+        When resuming from a checkpoint, stale normalizer statistics can cause
+        gradient explosion, especially with zero-std dimensions (e.g., contact
+        forces before the robot learns to grasp). Resetting forces the normalizer
+        to re-learn statistics from the new observation distribution.
+        """
+        from rsl_rl.modules import EmpiricalNormalization
+
+        for name, model in [("actor", self.actor), ("critic", self.critic)]:
+            for module_name, module in model.named_modules():
+                if isinstance(module, EmpiricalNormalization):
+                    zero_std_count = (module._std == 0).sum().item()
+                    old_count = module.count.item()
+                    module.reset()
+                    import logging
+
+                    logging.getLogger(__name__).info(
+                        f"Reset {name}.{module_name} normalizer (had {zero_std_count} zero-std dims, count={old_count})"
+                    )
 
     def get_policy(self) -> MLPModel:
         """Get the policy model."""
@@ -507,17 +566,20 @@ class PPO:
 
     def broadcast_parameters(self) -> None:
         """Broadcast model parameters to all GPUs."""
-        # Obtain the model parameters on current GPU
-        model_params = [self.actor.state_dict(), self.critic.state_dict()]
+        # Use direct parameter broadcast instead of broadcast_object_list
+        # broadcast_object_list uses pickling which can silently fail to update parameters
+        for param in self.actor.parameters():
+            torch.distributed.broadcast(param.data, src=0)
+        for param in self.critic.parameters():
+            torch.distributed.broadcast(param.data, src=0)
+        # Also broadcast non-parameter buffers (e.g., normalizer stats)
+        for buf in self.actor.buffers():
+            torch.distributed.broadcast(buf, src=0)
+        for buf in self.critic.buffers():
+            torch.distributed.broadcast(buf, src=0)
         if self.rnd:
-            model_params.append(self.rnd.predictor.state_dict())
-        # Broadcast the model parameters
-        torch.distributed.broadcast_object_list(model_params, src=0)
-        # Load the model parameters on all GPUs from source GPU
-        self.actor.load_state_dict(model_params[0])
-        self.critic.load_state_dict(model_params[1])
-        if self.rnd:
-            self.rnd.predictor.load_state_dict(model_params[2])
+            for param in self.rnd.predictor.parameters():
+                torch.distributed.broadcast(param.data, src=0)
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.

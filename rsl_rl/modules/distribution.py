@@ -154,7 +154,10 @@ class GaussianDistribution(Distribution):
 
         # Learnable std parameters
         if std_type == "scalar":
-            self.std_param = nn.Parameter(init_std * torch.ones(output_dim))
+            # Initialize so that softplus(std_param) = init_std
+            # inverse_softplus(x) = log(exp(x) - 1)
+            init_param = torch.log(torch.exp(init_std * torch.ones(output_dim)) - 1.0)
+            self.std_param = nn.Parameter(init_param)
         elif std_type == "log":
             self.log_std_param = nn.Parameter(torch.log(init_std * torch.ones(output_dim)))
         else:
@@ -170,9 +173,18 @@ class GaussianDistribution(Distribution):
         """Update the Gaussian distribution from MLP output."""
         mean = mlp_output
         if self.std_type == "scalar":
-            std = self.std_param.expand_as(mean)
+            std = torch.nn.functional.softplus(self.std_param).clamp(min=1e-6).expand_as(mean)
         elif self.std_type == "log":
             std = torch.exp(self.log_std_param).expand_as(mean)
+        # Safety: clamp std to prevent NaN in distribution after gradient corruption
+        if (std <= 0).any() or std.isnan().any():
+            import logging
+
+            logging.getLogger(__name__).warning(
+                f"Invalid std detected (min={std.min().item():.2e}, nan={std.isnan().sum().item()},"
+                f" neg={(std <= 0).sum().item()}). Clamping to 1e-6."
+            )
+            std = torch.nan_to_num(std, nan=1e-6).clamp(min=1e-6)
         self._distribution = Normal(mean, std)
 
     def sample(self) -> torch.Tensor:

@@ -43,9 +43,25 @@ class EmpiricalNormalization(nn.Module):
         """Return the current running standard deviation."""
         return self._std.squeeze(0).clone()
 
+    def reset(self) -> None:
+        """Reset running statistics to initial values.
+
+        This is useful when resuming training with a different number of
+        environments or GPUs, where the stale statistics can cause numerical
+        instability. The normalizer will re-learn statistics from new data.
+        """
+        self._mean.zero_()
+        self._var.fill_(1.0)
+        self._std.fill_(1.0)
+        self.count.zero_()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize mean and variance of values based on empirical values."""
-        return (x - self._mean) / (self._std + self.eps)
+        # Use eps as minimum std to prevent amplification of zero-variance dimensions
+        safe_std = torch.maximum(self._std, torch.full_like(self._std, self.eps))
+        normalized = (x - self._mean) / (safe_std + self.eps)
+        # Clip to prevent extreme values that cause gradient explosion during DDP
+        return normalized.clamp(-5.0, 5.0)
 
     @torch.jit.unused
     def update(self, x: torch.Tensor) -> None:

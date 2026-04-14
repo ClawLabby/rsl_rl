@@ -65,9 +65,8 @@ class OnPolicyRunner:
         obs = self.env.get_observations().to(self.device)
         self.alg.train_mode()  # switch to train mode (for dropout for example)
 
-        # Ensure all parameters are in-synced
+        # Ensure all parameters are in-sync across ranks
         if self.is_distributed:
-            print(f"Synchronizing parameters for rank {self.gpu_global_rank}...")
             self.alg.broadcast_parameters()
 
         # Initialize the logging writer
@@ -147,6 +146,10 @@ class OnPolicyRunner:
     ) -> dict:
         """Load the models and training state from a given path.
 
+        In multi-GPU mode, only rank 0 loads the checkpoint. Parameters are then
+        synchronized to all ranks via broadcast in learn(). This avoids a PyTorch
+        issue where load_state_dict silently fails on some GPU ranks.
+
         Args:
             path (str): Path to load the model from.
             load_cfg (dict | None): Optional dictionary that defines what models and states to load. If None, all
@@ -155,10 +158,29 @@ class OnPolicyRunner:
             map_location (str | None): Device mapping for loading the model.
         """
         loaded_dict = torch.load(path, weights_only=False, map_location=map_location)
+
+        if self.is_distributed and self.gpu_global_rank != 0:
+            # Non-rank-0 processes: only load iteration count, skip model/optimizer state
+            # Parameters will be broadcast from rank 0 in learn()
+            if (load_cfg is None or load_cfg.get("iteration", True)) and "iter" in loaded_dict:
+                self.current_learning_iteration = loaded_dict["iter"]
+            return loaded_dict.get("infos", {})
+
+        # Rank 0 (or single-GPU): load everything
+        # For multi-GPU, skip optimizer state — it will be reinitialized
+        if self.is_distributed and load_cfg is None:
+            load_cfg = {
+                "actor": True,
+                "critic": True,
+                "optimizer": False,  # Skip optimizer — stale state causes NaN after broadcast
+                "iteration": True,
+                "rnd": True,
+            }
+
         load_iteration = self.alg.load(loaded_dict, load_cfg, strict)
         if load_iteration:
             self.current_learning_iteration = loaded_dict["iter"]
-        return loaded_dict["infos"]
+        return loaded_dict.get("infos", {})
 
     def get_inference_policy(self, device: str | None = None) -> MLPModel:
         """Return the policy on the requested device for inference."""
